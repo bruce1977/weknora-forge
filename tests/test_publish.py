@@ -606,3 +606,394 @@ def test_publish_reuses_existing_tag_when_create_conflicts(client):
     assert data["success"] is True
     assert data["tag_ids"] == ["tag-exists"]
     assert data["tag_names"] == ["技术文档"]
+
+
+def test_publish_finds_existing_tag_beyond_first_page(client):
+    """Regression: the tag lookup must paginate past the first page.
+
+    Upstream lists 100 tags per page; an existing tag that sits on page 2 used
+    to be missed, so the fallback query after a 409 create-conflict failed and
+    the publish aborted.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["深页标签"]}
+    filler = [{"id": f"tag-{i}", "name": f"标签{i}"} for i in range(100)]
+
+    def _list_tags(request):
+        page = int(request.url.params.get("page", "1"))
+        if page == 1:
+            rows = filler
+        elif page == 2:
+            rows = [{"id": "tag-deep", "name": "深页标签"}]
+        else:
+            rows = []
+        return httpx.Response(
+            200, json={"success": True, "data": {"data": rows, "total": 101}}
+        )
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"success": True, "data": []})
+        )
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            return_value=httpx.Response(
+                409, json={"error": {"message": "tag already exists"}}
+            )
+        )
+        router.get(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(side_effect=_list_tags)
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/knowledge/manual").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"id": "kn-1", "parse_status": "pending"},
+                },
+            )
+        )
+        router.get(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "id": "kn-1",
+                        "custom_metadata": {},
+                        "parse_status": "pending",
+                    },
+                },
+            )
+        )
+        router.put(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(200, json={"success": True, "data": {}})
+        )
+        router.put(f"{UPSTREAM}/knowledge/manual/kn-1").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"id": "kn-1", "enable_status": "enabled"},
+                },
+            )
+        )
+        resp = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["success"] is True
+    assert data["tag_ids"] == ["tag-deep"]
+    assert data["tag_names"] == ["深页标签"]
+
+
+def _publish_mocks(router, *, fail_on_create: bool = False):
+    """Wire upstream mocks for a 409-conflict publish of a single existing tag.
+
+    Returns ``(list_route, create_handler)``: ``list_route`` carries the respx
+    call count, ``create_handler`` exposes ``.state["fail"]`` so a test can flip
+    the article-step outcome between requests.
+    """
+    router.get(VALIDATE_URL).mock(
+        return_value=httpx.Response(200, json={"success": True, "data": []})
+    )
+    router.post(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+        return_value=httpx.Response(409, json={"error": {"message": "tag already exists"}})
+    )
+    list_route = router.get(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {"data": [{"id": "tag-exists", "name": "技术文档"}], "total": 1},
+            },
+        )
+    )
+    create_handler = _create_manual_handler(fail_on_create=fail_on_create)
+    router.post(f"{UPSTREAM}/knowledge-bases/kb-1/knowledge/manual").mock(
+        side_effect=create_handler
+    )
+    router.get(f"{UPSTREAM}/knowledge/kn-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "id": "kn-1",
+                    "custom_metadata": {},
+                    "parse_status": "pending",
+                },
+            },
+        )
+    )
+    router.put(f"{UPSTREAM}/knowledge/kn-1").mock(
+        return_value=httpx.Response(200, json={"success": True, "data": {}})
+    )
+    router.put(f"{UPSTREAM}/knowledge/manual/kn-1").mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "data": {"id": "kn-1", "enable_status": "enabled"}},
+        )
+    )
+    return list_route, create_handler
+
+
+def _create_manual_handler(*, fail_on_create: bool = False):
+    """Handler for the manual-knowledge create route.
+
+    ``fail_on_create`` is read per call, so a test can flip it between requests.
+    """
+    state = {"fail": fail_on_create}
+
+    def _handler(request):
+        if state["fail"]:
+            return httpx.Response(500, json={"error": {"message": "db down"}})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {"id": "kn-1", "parse_status": "pending"},
+            },
+        )
+
+    _handler.state = state
+    return _handler
+
+
+def test_publish_caches_tag_lookup_between_publishes(client):
+    """A resolved tag is cached: the second publish must not re-scan the listing.
+
+    The conflict fallback resolves the tag once and primes the in-process tag
+    cache; the next publish with the same (api key, kb, name) is served from
+    cache instead of walking the paginated listing again.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["技术文档"]}
+    with respx.mock(assert_all_called=False) as router:
+        list_route, _create = _publish_mocks(router)
+        resp1 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+        resp2 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert resp1.json()["tag_ids"] == ["tag-exists"]
+    assert resp2.json()["tag_ids"] == ["tag-exists"]
+    # The listing was walked exactly once: the second publish hit the cache.
+    assert list_route.call_count == 1
+
+
+def test_publish_error_invalidates_tag_cache(client):
+    """A failed publish evicts this request's cached tags.
+
+    The first publish resolves and caches the tag; the second fails downstream
+    (which must invalidate the cached entry); the third publish therefore has
+    to walk the listing again instead of trusting a possibly stale cache.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["技术文档"]}
+    with respx.mock(assert_all_called=False) as router:
+        list_route, create_handler = _publish_mocks(router)
+        resp1 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+        # Fail the article step; tag resolution still succeeds via the cache.
+        create_handler.state["fail"] = True
+        resp_fail = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+        create_handler.state["fail"] = False
+        resp3 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp1.status_code == 200
+    assert resp_fail.status_code >= 400
+    assert resp3.status_code == 200
+    assert resp3.json()["tag_ids"] == ["tag-exists"]
+    # Walked on publish 1 and again after the eviction; publish 2 was cache-only.
+    assert list_route.call_count == 2
+
+
+def test_publish_primes_tag_cache_on_create_success(client):
+    """The create-first path primes the cache; the follow-up publish skips the listing.
+
+    The first publish creates the tag and the upstream echoes its id, which
+    primes the in-process tag cache.  Once the tag exists the create attempt
+    conflicts (409) and the fallback resolution must be served from that cache
+    instead of walking the paginated listing again.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["技术文档"]}
+    with respx.mock(assert_all_called=False) as router:
+        router.get(VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"success": True, "data": []})
+        )
+        state = {"created": False}
+
+        def _create_tag_handler(request):
+            if not state["created"]:
+                state["created"] = True
+                return httpx.Response(
+                    200,
+                    json={"success": True, "data": {"id": "tag-new", "name": "技术文档"}},
+                )
+            # The tag now exists upstream, so further creates conflict.
+            return httpx.Response(409, json={"error": {"message": "tag already exists"}})
+
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            side_effect=_create_tag_handler
+        )
+        list_route = router.get(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"data": [{"id": "tag-new", "name": "技术文档"}], "total": 1},
+                },
+            )
+        )
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/knowledge/manual").mock(
+            return_value=httpx.Response(
+                200, json={"success": True, "data": {"id": "kn-1", "parse_status": "pending"}}
+            )
+        )
+        router.get(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"id": "kn-1", "custom_metadata": {}, "parse_status": "pending"},
+                },
+            )
+        )
+        router.put(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(200, json={"success": True, "data": {}})
+        )
+        router.put(f"{UPSTREAM}/knowledge/manual/kn-1").mock(
+            return_value=httpx.Response(
+                200, json={"success": True, "data": {"id": "kn-1", "enable_status": "enabled"}}
+            )
+        )
+        resp1 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+        resp2 = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert resp1.json()["tag_ids"] == ["tag-new"]
+    assert resp2.json()["tag_ids"] == ["tag-new"]
+    # Publish 1 created the tag without needing the listing; publish 2's 409
+    # fallback was served from the cache primed during creation, so the
+    # paginated listing was never walked.
+    assert list_route.call_count == 0
+
+
+def test_publish_resolves_tag_when_create_returns_no_id(client):
+    """A create that succeeds without echoing an id still resolves the tag by name.
+
+    WeKnora accepted the tag creation but the response carried no id; the
+    fallback name lookup must resolve the freshly created tag instead of
+    letting a None id flow into the publish payload.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["技术文档"]}
+    with respx.mock(assert_all_called=False) as router:
+        router.get(VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"success": True, "data": []})
+        )
+        # The create is accepted but the response carries no id.
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            return_value=httpx.Response(200, json={"success": True})
+        )
+        list_route = router.get(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"data": [{"id": "tag-new", "name": "技术文档"}], "total": 1},
+                },
+            )
+        )
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/knowledge/manual").mock(
+            return_value=httpx.Response(
+                200, json={"success": True, "data": {"id": "kn-1", "parse_status": "pending"}}
+            )
+        )
+        router.get(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"id": "kn-1", "custom_metadata": {}, "parse_status": "pending"},
+                },
+            )
+        )
+        router.put(f"{UPSTREAM}/knowledge/kn-1").mock(
+            return_value=httpx.Response(200, json={"success": True, "data": {}})
+        )
+        router.put(f"{UPSTREAM}/knowledge/manual/kn-1").mock(
+            return_value=httpx.Response(
+                200, json={"success": True, "data": {"id": "kn-1", "enable_status": "enabled"}}
+            )
+        )
+        resp = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp.status_code == 200
+    # The id-less create fell back to the name lookup instead of sending [None].
+    assert resp.json()["tag_ids"] == ["tag-new"]
+    assert list_route.call_count == 1
+
+
+def test_publish_rejects_listing_row_without_id(client):
+    """A listing row that matches by name but carries no id is not a usable match.
+
+    The malformed row cannot supply a tag id for the publish payload; treating
+    it as a match would leak ``[None]`` downstream. Resolution must fail loudly
+    (502) and the publish must abort before any tag_ids payload is sent.
+    """
+    body = {"kb_id": "kb-1", "title": "t", "content": "c", "tag_names": ["技术文档"]}
+    with respx.mock(assert_all_called=False) as router:
+        router.get(VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"success": True, "data": []})
+        )
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            return_value=httpx.Response(409, json={"error": {"message": "tag already exists"}})
+        )
+
+        def _list_handler(request):
+            # Page 1 carries a malformed row (name, no id); page 2 is empty so
+            # the paginated walk terminates quickly.
+            page = request.url.params.get("page", "1")
+            data = [{"name": "技术文档"}] if page == "1" else []
+            return httpx.Response(
+                200, json={"success": True, "data": {"data": data, "total": len(data)}}
+            )
+
+        list_route = router.get(f"{UPSTREAM}/knowledge-bases/kb-1/tags").mock(
+            side_effect=_list_handler
+        )
+        manual_calls = {"n": 0}
+
+        def _manual_handler(request):
+            manual_calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"id": "kn-1", "parse_status": "pending"}},
+            )
+
+        router.post(f"{UPSTREAM}/knowledge-bases/kb-1/knowledge/manual").mock(
+            side_effect=_manual_handler
+        )
+        resp = client.post(
+            PUBLISH_PATH, json=body, headers=auth_headers("POST", PUBLISH_PATH)
+        )
+
+    assert resp.status_code == 502
+    # The id-less row was treated as a non-match: resolution failed loudly and
+    # the publish aborted before the article step could send [None] downstream.
+    assert manual_calls["n"] == 0
+    # The walk saw page 1 (malformed row) and page 2 (empty) before giving up.
+    assert list_route.call_count == 2

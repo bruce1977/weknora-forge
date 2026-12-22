@@ -36,6 +36,12 @@ HOP_BY_HOP = {
     "content-length",
 }
 
+# Tag lookup cache bounds (mirrors the api-key cache conventions): entries live
+# for _TAG_CACHE_TTL_SECONDS and the whole cache is dropped once it grows past
+# _TAG_CACHE_MAX_ENTRIES.  Publish errors invalidate the affected names eagerly.
+_TAG_CACHE_TTL_SECONDS = 300.0
+_TAG_CACHE_MAX_ENTRIES = 5000
+
 
 @dataclass
 class UpstreamResponse:
@@ -66,12 +72,54 @@ class WeKnoraClient:
         )
         # sha256(key) -> (expires_at, valid, message, upstream_status)
         self._api_key_cache: Dict[str, Tuple[float, bool, str, int]] = {}
+        # (sha256(key), kb_id, tag name) -> (expires_at, tag)
+        self._tag_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     def reset_cache(self) -> None:
         self._api_key_cache.clear()
+        self._tag_cache.clear()
+
+    # ------------------------------------------------------------------ #
+    # Tag lookup cache
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _tag_cache_key(api_key: str) -> str:
+        return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+
+    def _tag_cache_get(self, api_key: str, kb_id: str, name: str) -> Optional[Dict[str, Any]]:
+        cached = self._tag_cache.get((self._tag_cache_key(api_key), kb_id, name))
+        if cached and cached[0] > time.time():
+            return dict(cached[1])
+        return None
+
+    def _tag_cache_put(self, api_key: str, kb_id: str, name: str, tag: Dict[str, Any]) -> None:
+        if len(self._tag_cache) > _TAG_CACHE_MAX_ENTRIES:
+            self._tag_cache.clear()
+        expires_at = time.time() + _TAG_CACHE_TTL_SECONDS
+        self._tag_cache[(self._tag_cache_key(api_key), kb_id, name)] = (
+            expires_at,
+            dict(tag),
+        )
+
+    def invalidate_tags(
+        self, api_key: str, kb_id: str, names: Optional[Any] = None
+    ) -> None:
+        """Drop cached tag lookups for one knowledge base.
+
+        Parameter order mirrors :meth:`_tag_cache_put` (api key first).
+        ``names`` narrows the eviction to specific tag names; when omitted (or
+        falsy) the whole cache for that knowledge base is dropped.
+        """
+        key_hash = self._tag_cache_key(api_key)
+        if not names:
+            for key in [k for k in self._tag_cache if k[0] == key_hash and k[1] == kb_id]:
+                del self._tag_cache[key]
+            return
+        for name in names:
+            self._tag_cache.pop((key_hash, kb_id, name), None)
 
     # ------------------------------------------------------------------ #
     # Low level
@@ -263,14 +311,19 @@ class WeKnoraClient:
     # Semantic calls
     # ------------------------------------------------------------------ #
     async def list_tags(
-        self, kb_id: str, api_key: str, keyword: str = "", page_size: int = 100
+        self,
+        kb_id: str,
+        api_key: str,
+        keyword: str = "",
+        page: int = 1,
+        page_size: int = 100,
     ):
         resp = await self.call(
             "GET",
             f"/knowledge-bases/{kb_id}/tags",
             api_key=api_key,
             params={
-                "page": 1,
+                "page": page,
                 "page_size": page_size,
                 **({"keyword": keyword} if keyword else {}),
             },
@@ -282,12 +335,61 @@ class WeKnoraClient:
             else list(payload or [])
         )
 
+    # Hard cap on how many pages find_tag_by_name will walk; guards against an
+    # upstream that ignores the `page` parameter and keeps returning page 1.
+    _MAX_TAG_LOOKUP_PAGES = 100
+
     async def find_tag_by_name(
-        self, kb_id: str, api_key: str, name: str
+        self, kb_id: str, api_key: str, name: str, page_size: int = 100
     ) -> Optional[Dict[str, Any]]:
-        for tag in await self.list_tags(kb_id, api_key, keyword=name):
-            if tag.get("name") == name:
-                return tag
+        """Find a tag by exact name, serving from the short-lived tag cache when possible.
+
+        On a cache miss the paginated walk of :meth:`_find_tag_by_name_uncached`
+        runs and the resolved tag is cached for subsequent publishes.
+        """
+        cached = self._tag_cache_get(api_key, kb_id, name)
+        if cached is not None:
+            return cached
+        tag = await self._find_tag_by_name_uncached(kb_id, api_key, name, page_size)
+        if tag is not None:
+            self._tag_cache_put(api_key, kb_id, name, tag)
+        return tag
+
+    async def _find_tag_by_name_uncached(
+        self, kb_id: str, api_key: str, name: str, page_size: int = 100
+    ) -> Optional[Dict[str, Any]]:
+        """Find a tag by exact name, walking every page of the listing.
+
+        The upstream list endpoint is paginated (typically 100 per page) and the
+        keyword filter is fuzzy, so an exact match can sit past the first page.
+        Pages until the tag is found, the listing is exhausted (empty page), or
+        the upstream stops making progress (repeat of already-seen rows).
+        """
+        seen: set = set()
+        page = 1
+        while page <= self._MAX_TAG_LOOKUP_PAGES:
+            tags = await self.list_tags(
+                kb_id, api_key, keyword=name, page=page, page_size=page_size
+            )
+            fresh = 0
+            for tag in tags:
+                tag_id = tag.get("id")
+                if tag_id is not None:
+                    key = str(tag_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                fresh += 1
+                # A row without a usable id cannot serve as a tag id for
+                # publishing; treat it as a non-match so resolution fails
+                # loudly instead of letting None flow into the payload.
+                if tag_id and tag.get("name") == name:
+                    return tag
+            # Exhausted: empty page, or the upstream ignores `page` and repeats
+            # rows we have already seen.
+            if not tags or fresh == 0:
+                break
+            page += 1
         return None
 
     async def create_tag(
@@ -323,6 +425,10 @@ class WeKnoraClient:
         WeKnora rejects the create (which it does when the tag already exists). This
         avoids the trap where listing-by-keyword misses a deep page and we would
         otherwise create a duplicate tag with a different id.
+
+        Resolved tags are cached per (api key, knowledge base, name): the fallback
+        lookup is served from :attr:`_tag_cache` and publish failures evict the
+        affected entries (see PublishService._invalidate_tag_cache).
         """
         if not name:
             return None, "none"
@@ -333,7 +439,6 @@ class WeKnoraClient:
             return None, "missing"
         try:
             tag = await self.create_tag(kb_id, api_key, name, color, sort_order)
-            return tag, "created"
         except ForgeError:
             # The create was rejected, most likely because the tag already exists.
             # Resolve by querying rather than failing or silently duplicating.
@@ -341,6 +446,22 @@ class WeKnoraClient:
             if existing:
                 return existing, "reused"
             raise
+
+        if isinstance(tag, dict) and tag.get("id"):
+            # Prime the lookup cache so later publishes can resolve this tag
+            # without walking the paginated listing.
+            self._tag_cache_put(api_key, kb_id, name, tag)
+            return tag, "created"
+
+        # WeKnora accepted the create but the response carried no usable id;
+        # resolve the freshly created tag by name instead of passing None
+        # downstream as a tag id.
+        existing = await self.find_tag_by_name(kb_id, api_key, name)
+        if existing:
+            return existing, "created"
+        raise upstream_error(
+            f"WeKnora accepted the creation of tag '{name}' but did not expose its id"
+        )
 
     async def list_knowledge_bases(
         self, api_key: str, page: int = 1, page_size: int = 200

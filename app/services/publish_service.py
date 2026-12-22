@@ -154,8 +154,10 @@ class PublishService:
                 wait=wait_summary,
             )
         except ForgeError:
+            self._invalidate_tag_cache(req, api_key)
             raise
         except Exception as exc:  # noqa: BLE001
+            self._invalidate_tag_cache(req, api_key)
             raise upstream_error(str(exc)) from exc
 
     # ------------------------------------------------------------------ #
@@ -233,6 +235,17 @@ class PublishService:
         except Exception as exc:  # noqa: BLE001 - waiting must never fail the publish
             logger.warning("post-publish wait failed for %s: %s", knowledge_id, exc)
             return {"failed": True}, None
+
+    # ------------------------------------------------------------------ #
+    def _invalidate_tag_cache(self, req: PublishRequest, api_key: str) -> None:
+        """Drop this request's cached tag lookups after a failed publish.
+
+        A failure may mean the cached view is stale (tag renamed/deleted upstream,
+        or the conflict fallback cached a wrong row): evicting the names used by
+        this request forces the next publish to re-resolve them from scratch.
+        """
+        if req.tag_names:
+            self.client.invalidate_tags(api_key, req.kb_id, req.tag_names)
 
     # ------------------------------------------------------------------ #
     async def _maybe_rollback(self, knowledge_id: str, api_key: str) -> None:
